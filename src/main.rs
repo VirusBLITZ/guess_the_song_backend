@@ -165,12 +165,17 @@ const SONGS_ROUTE: &str = "/songs";
 async fn main() -> std::io::Result<()> {
     music_handler::start_instance_finder();
 
+    let port = std::env::var("PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(8080);
+
     HttpServer::new(|| {
         App::new()
             .service(index)
             .service(actix_files::Files::new(SONGS_ROUTE, "./songs_cache"))
     })
-    .bind(("127.0.0.1", 8080))?
+    .bind(("0.0.0.0", port))?
     .run()
     .await
 }

@@ -8,8 +8,6 @@
 *** Thanks again! Now go create something AMAZING! :D
 -->
 
-
-
 <!-- PROJECT SHIELDS -->
 <!--
 *** I'm using markdown "reference style" links for readability.
@@ -23,8 +21,6 @@
 [![Stargazers][stars-shield]][stars-url]
 [![Issues][issues-shield]][issues-url]
 [![MIT License][license-shield]][license-url]
-
-
 
 <!-- PROJECT LOGO -->
 <br />
@@ -43,8 +39,6 @@
     <a href="https://github.com/VirusBLITZ/guess_the_song_backend/issues">Request Feature</a>
   </p>
 </div>
-
-
 
 <!-- TABLE OF CONTENTS -->
 <details>
@@ -71,8 +65,6 @@
   </ol>
 </details>
 
-
-
 <!-- ABOUT THE PROJECT -->
 ## About The Project
 
@@ -81,21 +73,18 @@
 The server communicates over a simple websocket protocol that I came up with myself, it allows for a variety of clients and platforms!
 
 Some possible clients that could easily be made:
+
 * A phone app that can be used in group settings
 * A desktop app for optimal performance and usability
 * A terminal client for advanced users :smile:
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-
-
 ### Built With
 
 * [![Rust][rust-lang.org]][Rust-url]
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-
 
 <!-- GETTING STARTED -->
 ## Getting Started
@@ -104,9 +93,9 @@ To set this up locally, you will need the following:
 
 ### Prerequisites
 
-
 * rust [installation](https://www.rust-lang.org/tools/install)
 * yt-dlp
+
   ```sh
   pip install yt-dlp
   # ensure the program is in your PATH and can be executed
@@ -115,17 +104,18 @@ To set this up locally, you will need the following:
 ### Installation
 
 1. Clone the repo
+
    ```sh
    git clone https://github.com/your_username_/Project-Name.git
    ```
+
 2. Install cargo packages
+
    ```sh
    cargo c
    ```
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-
 
 <!-- USAGE EXAMPLES -->
 ## Usage
@@ -136,25 +126,30 @@ Running the server ⚙️
 cargo run
 ```
 
+### Docker
+
+Build and run with Docker:
+
+```sh
+docker build -t guess-the-song-backend .
+docker run --rm -p 8080:8080 -v gts_songs_cache:/app/songs_cache guess-the-song-backend
+```
+
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-
 
 <!-- ROADMAP -->
 ## Roadmap
 
-- [x] Lobby system
-- [x] Song downloads
-- [x] Song guessing flow
+* [x] Lobby system
+* [x] Song downloads
+* [x] Song guessing flow
 
-- [ ] Add more game modes
-- [ ] Allow changing the max guessing time
+* [ ] Add more game modes
+* [ ] Allow changing the max guessing time
 
 See the [open issues](https://github.com/VirusBLITZ/guess_the_song_backend/issues) for a full list of proposed features (and known issues).
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-
 
 <!-- CONTRIBUTING -->
 ## Contributing
@@ -172,16 +167,12 @@ Don't forget to give the project a star! Thanks again!
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-
-
 <!-- LICENSE -->
 ## License
 
 Distributed under the MIT License. See `LICENSE.txt` for more information.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-
 
 <!-- CONTACT -->
 ## Contact
@@ -192,8 +183,6 @@ Project Link: [https://github.com/VirusBLITZ/guess_the_song_backend](https://git
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-
-
 <!-- ACKNOWLEDGMENTS -->
 ## Acknowledgments
 
@@ -201,8 +190,6 @@ Project Link: [https://github.com/VirusBLITZ/guess_the_song_backend](https://git
 * [Img Shields](https://shields.io)
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-
 
 <!-- MARKDOWN LINKS & IMAGES -->
 <!-- https://www.markdownguide.org/basic-syntax/#reference-style-links -->
@@ -217,5 +204,4 @@ Project Link: [https://github.com/VirusBLITZ/guess_the_song_backend](https://git
 [license-shield]: https://img.shields.io/github/license/VirusBLITZ/guess_the_song_backend.svg?style=for-the-badge
 [license-url]: https://github.com/VirusBLITZ/guess_the_song_backend/blob/master/LICENSE
 
-[Rust]: https://img.shields.io/badge/rust-000000?style=for-the-badge&logo=rust&logoColor=orange
 [Rust-url]: https://rust-lang.org/

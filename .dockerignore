@@ -1,0 +1,7 @@
+target
+.git
+.gitignore
+README.md
+LICENSE
+songs_cache
+**/*.rs.bk
