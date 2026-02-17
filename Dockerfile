@@ -1,4 +1,4 @@
-FROM rust:1.75-bookworm AS builder
+FROM rust:1.90-bookworm AS builder
 WORKDIR /app
 
 # Build dependency graph first for better layer caching
