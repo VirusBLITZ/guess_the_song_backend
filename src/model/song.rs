@@ -1,23 +1,11 @@
-use std::string::String;
-
 #[derive(Debug)]
+#[allow(dead_code)] // the contents are only shown through Debug
 pub enum GettingSongError {
-    ReqwestErr(reqwest::Error),
-    InvidiousErr(invidious::InvidiousError),
+    InvalidId,
+    NoSongsFound,
+    YtDlpNotRunnable(std::io::Error),
+    YtDlpFailed(String),
     DownloadFailed(std::io::Error),
-    OtherError,
-}
-
-impl From<reqwest::Error> for GettingSongError {
-    fn from(value: reqwest::Error) -> Self {
-        GettingSongError::ReqwestErr(value)
-    }
-}
-
-impl From<invidious::InvidiousError> for GettingSongError {
-    fn from(value: invidious::InvidiousError) -> Self {
-        GettingSongError::InvidiousErr(value)
-    }
 }
 
 #[derive(Clone, Debug)]

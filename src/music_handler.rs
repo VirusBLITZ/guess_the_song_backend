@@ -1,314 +1,314 @@
-// const API_CLIENT: invidious::
-
-#[cfg(not(debug_assertions))]
-use std::process::Stdio;
 use std::{
     collections::BTreeMap,
-    fs,
-    process::{self},
-    sync::{
-        atomic::{AtomicUsize, Ordering::SeqCst},
-        mpsc::channel,
-        RwLock,
-    },
+    io,
+    path::Path,
+    process::{Command, Stdio},
+    sync::RwLock,
     thread,
-    time::Duration,
 };
 
-use invidious::{
-    hidden::SearchItem, ClientSync, ClientSyncTrait, CommonVideo, InvidiousError, MethodSync,
-};
 use once_cell::sync::Lazy;
-use rand::{seq::SliceRandom, Rng};
+use rand::seq::SliceRandom;
 use serde::Deserialize;
 
-use crate::model::song::{GettingSongError, Song};
+use crate::model::{
+    search_result::SearchResult,
+    song::{GettingSongError, Song},
+};
 
-// static API_CLIENT: Lazy<RwLock<invidious::ClientSync>> =
-//     Lazy::new(|| RwLock::new(invidious::ClientSync::default()));
+pub const SONGS_DIR: &str = "songs_cache";
+const MAX_SUGGESTIONS: usize = 6;
+/// how many songs get added at once from a channel or playlist
+const SONGS_PER_COLLECTION: usize = 5;
+/// the songs from a channel or playlist are picked from its top n
+const COLLECTION_POOL_SIZE: usize = 30;
+/// youtube intermittently answers downloads with a 403, trying again resolves it
+const DOWNLOAD_ATTEMPTS: usize = 2;
 
-const INSTANCE_COUNT: usize = 3;
-
-#[cfg(debug_assertions)]
-const INSTANCES_API_URI: &str = "NOT_THE_API";
-#[cfg(not(debug_assertions))]
-const INSTANCES_API_URI: &'static str = "https://api.invidious.io/instances.json?sort_by=health";
-const BACKUP_INSTANCES: [&str; 3] = [
-    "yt.oelrichsgarcia.de",
-    "invidious.einfachzocken.eu",
-    "iv.nboeck.de",
-    // "inv.bp.projectsegfau.lt",
-];
-static INSTANCE_FINDER: Lazy<InstanceFinder> =
-    Lazy::new(|| InstanceFinder::new(Vec::with_capacity(INSTANCE_COUNT)));
-
+/// The fields of a yt-dlp entry that we ask for in [`ENTRY_TEMPLATE`]
 #[derive(Deserialize)]
-struct Skip {}
-
-#[derive(Debug)]
-pub struct InstanceFinder {
-    instances: RwLock<Vec<String>>,
-    rr_index: AtomicUsize,
+struct Entry {
+    id: String,
+    title: Option<String>,
+    channel: Option<String>,
+    uploader: Option<String>,
+    /// set instead of `channel` for the videos of a channel
+    playlist_channel: Option<String>,
+    view_count: Option<u64>,
+    ie_key: Option<String>,
 }
 
-impl InstanceFinder {
-    fn new(instances: Vec<String>) -> Self {
-        Self {
-            instances: RwLock::new(instances),
-            rr_index: AtomicUsize::new(0),
+const ENTRY_TEMPLATE: &str = "%(.{id,title,channel,uploader,playlist_channel,view_count,ie_key})j";
+
+impl Entry {
+    fn into_song(self) -> Option<Song> {
+        Some(Song {
+            id: self.id,
+            title: self.title?,
+            artist: self
+                .channel
+                .or(self.uploader)
+                .or(self.playlist_channel)
+                .unwrap_or_default(),
+        })
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum SourceKind {
+    Video,
+    Channel,
+    Playlist,
+}
+
+impl SourceKind {
+    /// Ids come from the clients and end up in urls and file paths, so
+    /// anything that doesn't look like a youtube id is rejected.
+    fn from_id(id: &str) -> Option<Self> {
+        if !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        match id {
+            _ if id.len() == 11 => Some(Self::Video),
+            _ if id.starts_with("UC") => Some(Self::Channel),
+            _ if id.starts_with("PL") => Some(Self::Playlist),
+            _ => None,
         }
     }
+}
 
-    pub fn get_instance(&self) -> String {
-        let instances = self.instances.read().unwrap();
-        let rr_idx = self.rr_index.load(SeqCst);
-        self.rr_index.store((rr_idx + 1) % instances.len(), SeqCst);
-        instances.get(rr_idx).unwrap().clone()
-    }
+fn yt_dlp() -> Command {
+    let mut command = Command::new("yt-dlp");
+    command
+        .args(["--ignore-config", "--no-warnings", "--socket-timeout", "10"])
+        .stdin(Stdio::null());
+    command
+}
 
-    fn backup_instances() -> Vec<String> {
-        BACKUP_INSTANCES
-            .iter()
-            .map(|s| s.to_string())
-            .collect::<Vec<_>>()
-    }
-
-    /// Select the healthiest instance from the list of instances and replace the current ones
-    fn update_instances(&self) {
-        let best_instances = match reqwest::blocking::get(INSTANCES_API_URI) {
-            Ok(res) => match res.json::<Vec<(String, Skip)>>() {
-                Ok(instances) => {
-                    let mut uris: Vec<String> = Vec::with_capacity(INSTANCE_COUNT);
-                    instances
-                        .into_iter()
-                        .take(INSTANCE_COUNT)
-                        .for_each(|(uri, _)| uris.push(uri));
-                    uris
-                }
-                Err(_) => {
-                    eprintln!("Failed to parse instances.json");
-                    InstanceFinder::backup_instances()
-                }
-            },
-            Err(_) => {
-                eprintln!("[UPDATER] couldn't get instances, using backup instances");
-                InstanceFinder::backup_instances()
-            }
-        };
-        println!("[UPDATER] using instances: {:?}", best_instances);
-        let mut instances = self.instances.write().unwrap();
-        instances.clear();
-        instances.extend(best_instances);
+/// Logs the yt-dlp version, nothing works without it
+pub fn check_yt_dlp() {
+    match Command::new("yt-dlp").arg("--version").output() {
+        Ok(out) if out.status.success() => println!(
+            "[MUSIC] using yt-dlp {}",
+            String::from_utf8_lossy(&out.stdout).trim()
+        ),
+        Ok(out) => eprintln!(
+            "[MUSIC] yt-dlp is not working: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(err) => eprintln!("[MUSIC] could not run yt-dlp, is it installed? {}", err),
     }
 }
 
-pub fn start_instance_finder() {
-    println!("[MUSIC] starting instance updater");
-    thread::spawn(|| loop {
-        INSTANCE_FINDER.update_instances();
-        thread::sleep(Duration::from_secs(60 * 480)); // 8 hours
-    });
+/// Get the metadata of up to `limit` entries behind a url without downloading them
+fn fetch_entries(url: &str, limit: usize) -> Result<Vec<Entry>, GettingSongError> {
+    let output = yt_dlp()
+        .args(["--flat-playlist", "--skip-download", "--playlist-end"])
+        .arg(limit.to_string())
+        .args(["--print", ENTRY_TEMPLATE, "--", url])
+        .output()
+        .map_err(GettingSongError::YtDlpNotRunnable)?;
+
+    let entries = parse_entries(&String::from_utf8_lossy(&output.stdout));
+    if entries.is_empty() && !output.status.success() {
+        return Err(GettingSongError::YtDlpFailed(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(entries)
 }
 
-/// multithreaded playlist resolver
-fn common_vids_from_id(id: &str) -> Result<Vec<CommonVideo>, GettingSongError> {
-    if id.starts_with("UC") {
-        let get_channel_vids = || get_client().channel_videos(id, Some("sort_by=popular"));
-
-        let channel_vids = get_channel_vids();
-
-        return match channel_vids {
-            Ok(vids) => Ok(vids.videos),
-            // second try with other instance/client, needed when region blocked
-            Err(_) => Ok(get_channel_vids()?.videos),
-        };
-    }
-    if !id.starts_with("PL") {
-        return Ok(vec![]);
-    };
-    let playlist = get_client().playlist(id, None)?;
-    let (tx, rx) = channel::<Option<CommonVideo>>();
-
-    playlist.videos.into_iter().for_each(|playlist_item| {
-        let tx = tx.clone();
-        thread::spawn(move || {
-            // tx.send(Some(get_client().video(&playlist_item.id.as_str(), None).unwrap().into()))
-            tx.send(match get_client().video(&playlist_item.id, None) {
-                Ok(vid) => Some(vid.into()),
-                Err(_) => None,
-            })
-        });
-    });
-    let mut common_vids: Vec<CommonVideo> = vec![];
-    for _ in 0..playlist.video_count {
-        common_vids.push(rx.recv().unwrap().ok_or(GettingSongError::OtherError)?);
-    }
-    Ok(common_vids)
+fn parse_entries(output: &str) -> Vec<Entry> {
+    output
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
 }
 
-static QUERY_CACHE: Lazy<RwLock<BTreeMap<String, Vec<SearchItem>>>> =
+fn encode_query(query: &str) -> String {
+    query
+        .bytes()
+        .map(|b| match b {
+            b' ' => "+".to_owned(),
+            _ if b.is_ascii_alphanumeric() => (b as char).to_string(),
+            _ => format!("%{:02X}", b),
+        })
+        .collect()
+}
+
+static QUERY_CACHE: Lazy<RwLock<BTreeMap<String, Vec<SearchResult>>>> =
     Lazy::new(|| RwLock::new(BTreeMap::new()));
-static ID_METADATA_CACHE: Lazy<RwLock<BTreeMap<String, CommonVideo>>> =
+static ID_METADATA_CACHE: Lazy<RwLock<BTreeMap<String, Song>>> =
     Lazy::new(|| RwLock::new(BTreeMap::new()));
-pub fn get_suggestions(query: &str) -> Result<Vec<SearchItem>, InvidiousError> {
-    {
-        let cache_read = QUERY_CACHE.read().unwrap();
-        if let Some(items) = cache_read.get(query) {
-            return Ok(items.clone());
-        }
-    }
 
-    let client = get_client();
-    println!("using instance: {} for this query", client.get_instance());
-
+pub fn get_suggestions(query: &str) -> Result<Vec<SearchResult>, GettingSongError> {
     let query = query.trim_matches('"');
-    let results = client
-        .search(Some(format!("q={}", query.replace(' ', "+")).as_str()))?
-        .items
-        .into_iter()
-        .take(6)
-        .collect::<Vec<_>>();
-
-    if results.is_empty() {
-        return Ok(vec![]);
+    if let Some(items) = QUERY_CACHE.read().unwrap().get(query) {
+        return Ok(items.clone());
     }
 
+    let url = format!(
+        "https://www.youtube.com/results?search_query={}",
+        encode_query(query)
+    );
+    // some results are of a kind that can't be added, so request a few more
+    let (results, songs) = to_suggestions(fetch_entries(&url, MAX_SUGGESTIONS * 2)?);
+    if results.is_empty() {
+        return Ok(results);
+    }
+
+    ID_METADATA_CACHE
+        .write()
+        .unwrap()
+        .extend(songs.into_iter().map(|song| (song.id.clone(), song)));
     QUERY_CACHE
         .write()
         .unwrap()
         .insert(query.to_owned(), results.clone());
 
-    let mut write_id_cache = ID_METADATA_CACHE.write().unwrap();
-    results.iter().for_each(|search_item: &SearchItem| {
-        match search_item {
-            SearchItem::Video(vd) => {
-                write_id_cache.insert(vd.id.clone(), vd.clone());
-            }
-            _ => (), // channel & playlist vids would need another request
-        };
-    });
-
     Ok(results)
 }
 
-fn get_client() -> ClientSync {
-    ClientSync::with_method(
-        format!("https://{}", INSTANCE_FINDER.get_instance()),
-        MethodSync::Isahc,
-    )
-}
-
-fn songs_from_common_vids(vids: Vec<CommonVideo>) -> Result<Vec<Song>, GettingSongError> {
+/// Returns the suggestions and the metadata of the videos among them
+fn to_suggestions(entries: Vec<Entry>) -> (Vec<SearchResult>, Vec<Song>) {
+    let mut results = vec![];
     let mut songs = vec![];
-    let (tx, rx) = std::sync::mpsc::channel::<Option<Song>>();
-
-    let song_count = std::cmp::min(vids.len(), 5);
-    let mut top30: Vec<CommonVideo> = vids.into_iter().take(30).collect();
-    let mut initial_vids = vec![];
-    for _ in 0..song_count {
-        initial_vids.push(top30.swap_remove(rand::thread_rng().gen_range(0..top30.len())));
-    }
-
-    for vid in initial_vids {
-        let tx = tx.clone();
-        thread::spawn(move || {
-            tx.send(download_song_from_id(&vid.id).ok()).unwrap();
+    for entry in entries {
+        if results.len() == MAX_SUGGESTIONS {
+            break;
+        }
+        let is_video = entry.ie_key.as_deref() == Some("Youtube");
+        let type_ = match SourceKind::from_id(&entry.id) {
+            Some(SourceKind::Video) if is_video => "video",
+            Some(SourceKind::Channel) => "channel",
+            Some(SourceKind::Playlist) => "playlist",
+            _ => continue, // e.g. auto generated mixes
+        };
+        let Some(song) = entry.into_song() else {
+            continue;
+        };
+        results.push(SearchResult {
+            name: song.title.clone(),
+            id: song.id.clone(),
+            r#type: type_.to_owned(),
         });
-    }
-
-    for _ in 0..song_count {
-        if let Some(song) = rx.recv().unwrap() {
+        if is_video {
             songs.push(song);
         }
     }
-
-    let mut attempts = 0;
-    while songs.len() < song_count && attempts < 5 {
-        let vid = top30.choose(&mut rand::thread_rng()).unwrap();
-        if !songs.iter().any(|s| s.id == vid.id) {
-            if let Some(song) = download_song_from_id(&vid.id).ok() {
-                songs.push(song);
-            }
-        }
-        attempts += 1;
-    }
-
-    Ok(songs)
+    (results, songs)
 }
 
-fn download_song_from_id(id: &str) -> Result<Song, GettingSongError> {
-    let mut songs_dir = std::env::current_dir().unwrap();
-    songs_dir.push("songs_cache");
-
-    if !songs_dir.exists() {
-        fs::create_dir(&songs_dir).unwrap();
+fn get_metadata(id: &str) -> Result<Song, GettingSongError> {
+    if let Some(song) = ID_METADATA_CACHE.read().unwrap().get(id) {
+        return Ok(song.clone());
     }
 
-    let metadata = {
-        let read_metadata = ID_METADATA_CACHE.read().unwrap();
-        if let Some(metadata) = read_metadata.get(id) {
-            metadata.clone()
-        } else {
-            drop(read_metadata);
-            let vid = CommonVideo::from(
-                get_client()
-                    .video(id, None)
-                    .map_err(GettingSongError::from)?,
-            );
-            let mut write_metadata = ID_METADATA_CACHE.write().unwrap();
-            write_metadata.insert(id.to_owned(), vid.clone());
-            vid
-        }
-    };
-
-    if !fs::read_dir(&songs_dir)
+    let song = fetch_entries(&format!("https://www.youtube.com/watch?v={}", id), 1)?
+        .into_iter()
+        .find_map(Entry::into_song)
+        .ok_or(GettingSongError::NoSongsFound)?;
+    ID_METADATA_CACHE
+        .write()
         .unwrap()
-        .any(|entry| entry.unwrap().file_name() == id)
-    {
-        let command = &mut process::Command::new("yt-dlp");
-        let cmd = command.current_dir(songs_dir.to_str().unwrap()).args([
-            "-f",
-            "bestaudio[acodec=opus]",
-            "--max-filesize",
-            "6000k",
-            "-o",
-            "%(id)s",
-            "--",
-            id,
-        ]);
+        .insert(id.to_owned(), song.clone());
+    Ok(song)
+}
 
-        #[cfg(not(debug_assertions))]
-        let mut handle = cmd
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("spawning yt-dlp to work");
-        #[cfg(debug_assertions)]
-        let mut handle = cmd.spawn().expect("spawning yt-dlp to work");
+fn get_channel_songs(id: &str) -> Result<Vec<Song>, GettingSongError> {
+    let url = format!("https://www.youtube.com/channel/{}/videos", id);
+    // yt-dlp only lists the newest videos first, so look for the popular ones ourselves
+    let mut entries = fetch_entries(&url, 100)?;
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.view_count));
+    Ok(entries
+        .into_iter()
+        .filter_map(Entry::into_song)
+        .take(COLLECTION_POOL_SIZE)
+        .collect())
+}
 
-        match handle.wait() {
-            Ok(_) => {
-                println!("yt-dlp download successful, filename: {}", id);
-            }
-            Err(e) => {
-                eprintln!("yt-dlp download failed: {}", e);
-                return Err(GettingSongError::DownloadFailed(e));
-            }
-        };
+fn get_playlist_songs(id: &str) -> Result<Vec<Song>, GettingSongError> {
+    let url = format!("https://www.youtube.com/playlist?list={}", id);
+    Ok(fetch_entries(&url, COLLECTION_POOL_SIZE)?
+        .into_iter()
+        .filter_map(Entry::into_song)
+        .collect())
+}
+
+/// Download a few random songs out of the given ones
+fn download_some(mut songs: Vec<Song>) -> Result<Vec<Song>, GettingSongError> {
+    songs.shuffle(&mut rand::thread_rng());
+    let target = songs.len().min(SONGS_PER_COLLECTION);
+    let replacements = songs.split_off(target);
+
+    let downloads: Vec<_> = songs
+        .into_iter()
+        .map(|song| thread::spawn(move || download_song(&song.id).map(|_| song)))
+        .collect();
+    let mut downloaded: Vec<Song> = downloads
+        .into_iter()
+        .filter_map(|download| download.join().ok()?.ok())
+        .collect();
+
+    // make up for the ones that failed
+    for song in replacements.into_iter().take(SONGS_PER_COLLECTION) {
+        if downloaded.len() == target {
+            break;
+        }
+        if download_song(&song.id).is_ok() {
+            downloaded.push(song);
+        }
     }
 
-    // ensure the file is actually there
-    if !songs_dir.join(id).exists() {
-        return Err(GettingSongError::DownloadFailed(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
+    if downloaded.is_empty() {
+        return Err(GettingSongError::NoSongsFound);
+    }
+    Ok(downloaded)
+}
+
+/// Ensure that the audio for the video id is in the songs cache
+fn download_song(id: &str) -> Result<(), GettingSongError> {
+    let songs_dir = Path::new(SONGS_DIR);
+    let song_path = songs_dir.join(id);
+
+    for _ in 0..DOWNLOAD_ATTEMPTS {
+        if song_path.exists() {
+            return Ok(());
+        }
+        let status = yt_dlp()
+            .current_dir(songs_dir)
+            .args([
+                "--quiet",
+                "-f",
+                // prefer a lower quality over skipping the song because of its size
+                "bestaudio[acodec=opus][filesize<6000K]/bestaudio[acodec=opus]",
+                "--max-filesize",
+                "6000k",
+                "-o",
+                "%(id)s",
+                "--",
+            ])
+            .arg(format!("https://www.youtube.com/watch?v={}", id))
+            .status()
+            .map_err(GettingSongError::YtDlpNotRunnable)?;
+        if status.success() {
+            break;
+        }
+        eprintln!("[MUSIC] yt-dlp download of {} failed: {}", id, status);
+    }
+
+    // yt-dlp also succeeds when it skips a file that is too large
+    if !song_path.exists() {
+        return Err(GettingSongError::DownloadFailed(io::Error::new(
+            io::ErrorKind::NotFound,
             "file not found",
         )));
     }
-
-    Ok(Song {
-        id: id.to_owned(),
-        title: metadata.title,
-        artist: metadata.author,
-    })
+    println!("[MUSIC] downloaded {}", id);
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -318,12 +318,80 @@ pub enum OneOrMoreSongs {
 }
 
 pub fn get_one_or_more_songs_from_id(id: &str) -> Result<OneOrMoreSongs, GettingSongError> {
-    match id[..2].as_ref() {
-        "UC" | "PL" => {
-            let vids = common_vids_from_id(id)?;
-            let songs = songs_from_common_vids(vids)?;
-            Ok(OneOrMoreSongs::More(songs))
+    match SourceKind::from_id(id).ok_or(GettingSongError::InvalidId)? {
+        SourceKind::Video => {
+            let song = get_metadata(id)?;
+            download_song(id)?;
+            Ok(OneOrMoreSongs::One(song))
         }
-        _ => Ok(OneOrMoreSongs::One(download_song_from_id(id)?)),
+        SourceKind::Channel => Ok(OneOrMoreSongs::More(download_some(get_channel_songs(id)?)?)),
+        SourceKind::Playlist => Ok(OneOrMoreSongs::More(download_some(get_playlist_songs(
+            id,
+        )?)?)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_the_kind_of_an_id() {
+        let kind = SourceKind::from_id;
+        assert_eq!(kind("dQw4w9WgXcQ"), Some(SourceKind::Video));
+        assert_eq!(kind("-K6vbk0Rwek"), Some(SourceKind::Video));
+        // a video id may start like a playlist id
+        assert_eq!(kind("PLw4w9WgXcQ"), Some(SourceKind::Video));
+        assert_eq!(kind("UC_kRDKYrUlrbtrSiyu5Tflg"), Some(SourceKind::Channel));
+        assert_eq!(kind("PLCD0445C57F2B7F41"), Some(SourceKind::Playlist));
+    }
+
+    #[test]
+    fn rejects_everything_that_is_not_an_id() {
+        for id in [
+            "",
+            "x",
+            "ü",
+            "../main.rs",
+            "../../a.txt",
+            "http://a.bc",
+            "PL/../../etc/passwd",
+            "https://example.com/video",
+            "RDdQw4w9WgXcQ",
+        ] {
+            assert_eq!(SourceKind::from_id(id), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn encodes_queries() {
+        assert_eq!(encode_query("daft punk"), "daft+punk");
+        assert_eq!(encode_query("a&b=c#ü"), "a%26b%3Dc%23%C3%BC");
+    }
+
+    #[test]
+    fn converts_search_results() {
+        let entries = parse_entries(
+            r#"{"id": "UCuAXFkgsw1L7xaCfnd5JJOw", "title": "Rick Astley", "channel": "Rick Astley", "ie_key": "YoutubeTab"}
+{"id": "RDm1k3Cpke4yU", "title": "Mix - Rick Astley", "ie_key": "YoutubeTab"}
+not json
+{"id": "dQw4w9WgXcQ", "title": "Never Gonna Give You Up", "channel": "Rick Astley", "ie_key": "Youtube", "view_count": 1}"#,
+        );
+        let (results, songs) = to_suggestions(entries);
+        assert_eq!(
+            serde_json::to_string(&results).unwrap(),
+            r#"[{"name":"Rick Astley","id":"UCuAXFkgsw1L7xaCfnd5JJOw","type":"channel"},{"name":"Never Gonna Give You Up","id":"dQw4w9WgXcQ","type":"video"}]"#
+        );
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].artist, "Rick Astley");
+    }
+
+    #[test]
+    fn uses_the_channel_name_for_channel_videos() {
+        let mut entries = parse_entries(
+            r#"{"id": "4uPCwfHYAlk", "title": "Hold Me In Your Arms", "playlist_channel": "Rick Astley"}"#,
+        );
+        let song = entries.remove(0).into_song().unwrap();
+        assert_eq!(song.artist, "Rick Astley");
     }
 }

@@ -12,7 +12,7 @@ use actix_web::{get, web, App, Error, HttpRequest, HttpResponse, HttpServer};
 use actix_web_actors::ws::{self, CloseCode, CloseReason};
 use game::{ServerMessage, UserAction};
 
-use model::{search_result::SearchResult, user::User};
+use model::user::User;
 
 pub struct UserSocket {
     pub user: Arc<RwLock<User>>,
@@ -90,16 +90,9 @@ impl Handler<ServerMessage> for UserSocket {
             ServerMessage::UserUnready(name) => format!("user_unready \"{}\"", name),
             ServerMessage::GameStartAt(time) => format!("game_start_at {}", time),
             ServerMessage::GameStartSelect => "game_start_select".to_string(),
-            ServerMessage::Suggestion(songs) => format!(
-                "suggestions {}",
-                serde_json::to_string(
-                    &songs
-                        .into_iter()
-                        .map(SearchResult::from)
-                        .collect::<Vec<_>>()
-                )
-                .unwrap()
-            ),
+            ServerMessage::Suggestion(songs) => {
+                format!("suggestions {}", serde_json::to_string(&songs).unwrap())
+            }
             ServerMessage::AddedSong(song) => format!(
                 "added_song {}",
                 serde_json::to_string(&(song.title, song.artist)).unwrap()
@@ -163,7 +156,9 @@ const SONGS_ROUTE: &str = "/songs";
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
-    music_handler::start_instance_finder();
+    music_handler::check_yt_dlp();
+    // has to exist before the file service gets created, otherwise it only returns 404s
+    std::fs::create_dir_all(music_handler::SONGS_DIR)?;
 
     let port = std::env::var("PORT")
         .ok()
@@ -171,9 +166,10 @@ async fn main() -> std::io::Result<()> {
         .unwrap_or(8080);
 
     HttpServer::new(|| {
-        App::new()
-            .service(index)
-            .service(actix_files::Files::new(SONGS_ROUTE, "./songs_cache"))
+        App::new().service(index).service(actix_files::Files::new(
+            SONGS_ROUTE,
+            music_handler::SONGS_DIR,
+        ))
     })
     .bind(("0.0.0.0", port))?
     .run()
