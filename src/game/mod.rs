@@ -11,7 +11,7 @@ use actix::{Addr, Message};
 use once_cell::sync::Lazy;
 
 use crate::{
-    model::{song::Song, user::User},
+    model::{search_result::SearchResult, song::Song, user::User},
     music_handler, UserSocket,
 };
 
@@ -72,7 +72,7 @@ pub enum ServerMessage {
     GameStartAt(u128),
     // song selection
     GameStartSelect,
-    Suggestion(Vec<invidious::hidden::SearchItem>),
+    Suggestion(Vec<SearchResult>),
     AddedSong(Song),
     RemovedSong(u32),
     // guessing
@@ -338,7 +338,7 @@ pub fn handle_user_msg(action: UserAction, user: Arc<RwLock<User>>) -> Option<()
         UserAction::GetSuggestions(query) => {
             send_msg(match music_handler::get_suggestions(&query) {
                 Ok(songs) => ServerMessage::Suggestion(songs),
-                Err(err) => ServerMessage::Error(err.to_string()),
+                Err(err) => ServerMessage::Error(format!("{:?}", err)),
             });
         }
         UserAction::AddSong(source_id) => {
@@ -349,8 +349,9 @@ pub fn handle_user_msg(action: UserAction, user: Arc<RwLock<User>>) -> Option<()
                 ));
                 return None;
             }
+            let game_id = read_user.game_id?;
             let games = GAMES.read().unwrap();
-            let game = games.get(&read_user.game_id?)?;
+            let game = games.get(&game_id)?;
             if !matches!(
                 &game.state,
                 GameStatus::Playing(PlayPhase::SelectingSongs(_))
@@ -366,21 +367,18 @@ pub fn handle_user_msg(action: UserAction, user: Arc<RwLock<User>>) -> Option<()
             let user_c = user.clone();
             let cloned_addr = user_addr.clone();
             thread::spawn(move || {
-                let read_user = user_c.read().unwrap();
-
+                // don't hold any locks here: leaving the game needs to write to the
+                // user while holding the games lock, so it would block all games
                 let song_or_songs = music_handler::get_one_or_more_songs_from_id(&source_id);
                 match song_or_songs {
                     Ok(song_or_songs) => {
                         let mut games = GAMES.write().unwrap();
-                        let game = games
-                            .get_mut(match &read_user.game_id {
-                                Some(id) => id,
-                                None => {
-                                    return;
-                                }
-                            })
-                            .unwrap();
-                        drop(read_user);
+                        let Some(game) = games.get_mut(&game_id) else {
+                            return;
+                        };
+                        if !game.players.iter().any(|p| Arc::ptr_eq(p, &user_c)) {
+                            return; // left during the download
+                        }
 
                         let user_songs = match &mut game.state {
                             GameStatus::Playing(game_songs) => match game_songs {
@@ -417,11 +415,7 @@ pub fn handle_user_msg(action: UserAction, user: Arc<RwLock<User>>) -> Option<()
                         }
                     }
                     Err(err) => {
-                        read_user
-                            .ws
-                            .as_ref()
-                            .unwrap()
-                            .do_send(ServerMessage::Error(format!("{:#?}", err)));
+                        cloned_addr.do_send(ServerMessage::Error(format!("{:#?}", err)));
                     }
                 }
             });

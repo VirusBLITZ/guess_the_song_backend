@@ -94,12 +94,14 @@ To set this up locally, you will need the following:
 ### Prerequisites
 
 * rust [installation](https://www.rust-lang.org/tools/install)
-* yt-dlp
+* yt-dlp, used to search for and download songs
 
   ```sh
-  pip install yt-dlp
+  pip install -U "yt-dlp[default,deno]"
   # ensure the program is in your PATH and can be executed
   ```
+
+  If songs stop working, update yt-dlp first. YouTube changes often break older versions.
 
 ### Installation
 
